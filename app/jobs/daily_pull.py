@@ -1,0 +1,363 @@
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+import logging
+import os
+import random
+import sys
+import time
+from typing import Any
+
+import httpx
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Connection
+
+logger = logging.getLogger("soilence.daily_pull")
+
+OPEN_METEO_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
+ERA5_PUBLICATION_LAG_DAYS = 5
+DEFAULT_TRAILING_DAYS = 14
+
+VARIABLE_CONFIG: dict[str, dict[str, Any]] = {
+    "soil_moisture_0_to_7cm": {
+        "metric": "soil_moisture_0_7cm",
+        "agg": "mean",
+        "min_hours": 20,
+        "decimals": 4,
+    },
+    "soil_temperature_0_to_7cm": {
+        "metric": "soil_temp_c",
+        "agg": "mean",
+        "min_hours": 20,
+        "decimals": 2,
+    },
+    "precipitation": {
+        "metric": "precip_mm",
+        "agg": "sum",
+        "min_hours": 24,
+        "decimals": 2,
+    },
+}
+
+UNIT_ALIASES: dict[str, str] = {
+    "m³/m³": "m3/m3",
+    "m3/m3": "m3/m3",
+    "°C": "C",
+    "C": "C",
+    "mm": "mm",
+}
+
+
+class GuardError(RuntimeError):
+    """Raised when an external API contract invariant fails."""
+
+
+class UtcOffsetGuardError(GuardError):
+    pass
+
+
+class UnitsMismatchError(GuardError):
+    pass
+
+
+@dataclass(frozen=True)
+class MetricSpec:
+    code: str
+    unit: str
+    min_valid: float
+    max_valid: float
+
+
+@dataclass(frozen=True)
+class DailyObservation:
+    metric: str
+    observed_at: datetime
+    value: float
+    quality_flag: str
+
+
+@dataclass(frozen=True)
+class AggregationResult:
+    rows: list[DailyObservation]
+    discarded_incomplete: int
+
+
+def _normalize_unit(raw_unit: str | None) -> str | None:
+    if raw_unit is None:
+        return None
+    return UNIT_ALIASES.get(raw_unit, raw_unit)
+
+
+def aggregate_hourly_payload(
+    payload: dict[str, Any],
+    metrics_specs: dict[str, MetricSpec],
+) -> AggregationResult:
+    """Pure function: validates guards and aggregates hourly Open-Meteo arrays into daily UTC rows."""
+    utc_offset = payload.get("utc_offset_seconds")
+    if utc_offset != 0:
+        raise UtcOffsetGuardError(f"Expected utc_offset_seconds=0, got {utc_offset!r}")
+
+    hourly_units = payload.get("hourly_units")
+    if not isinstance(hourly_units, dict):
+        raise UnitsMismatchError("Missing hourly_units object in Open-Meteo response")
+
+    for api_var, cfg in VARIABLE_CONFIG.items():
+        metric_code = cfg["metric"]
+        spec = metrics_specs.get(metric_code)
+        if spec is None:
+            raise UnitsMismatchError(f"Missing MetricSpec for {metric_code!r}")
+
+        actual_unit = _normalize_unit(hourly_units.get(api_var))
+        if actual_unit != spec.unit:
+            raise UnitsMismatchError(
+                f"Unit mismatch for {api_var} ({metric_code}): expected {spec.unit!r}, got {hourly_units.get(api_var)!r}"
+            )
+
+    hourly = payload.get("hourly")
+    if not isinstance(hourly, dict) or "time" not in hourly:
+        raise GuardError("Missing hourly time series in Open-Meteo response")
+
+    times: list[str] = hourly["time"]
+    buckets: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+
+    for idx, ts_str in enumerate(times):
+        day_key = ts_str[:10]  # YYYY-MM-DD in GMT
+        for api_var in VARIABLE_CONFIG:
+            series = hourly.get(api_var)
+            if series is None or idx >= len(series):
+                continue
+            val = series[idx]
+            if val is not None:
+                buckets[day_key][api_var].append(float(val))
+
+    rows: list[DailyObservation] = []
+    discarded_incomplete = 0
+
+    for day_key in sorted(buckets.keys()):
+        observed_at = datetime.fromisoformat(f"{day_key}T00:00:00+00:00").astimezone(timezone.utc)
+        for api_var, cfg in VARIABLE_CONFIG.items():
+            values = buckets[day_key].get(api_var, [])
+            if len(values) < cfg["min_hours"]:
+                discarded_incomplete += 1
+                continue
+
+            raw_agg = (sum(values) / len(values)) if cfg["agg"] == "mean" else sum(values)
+            agg_value = round(raw_agg, cfg["decimals"])
+
+            spec = metrics_specs[cfg["metric"]]
+            quality_flag = "OK" if (spec.min_valid <= agg_value <= spec.max_valid) else "OUT_OF_RANGE"
+
+            rows.append(
+                DailyObservation(
+                    metric=spec.code,
+                    observed_at=observed_at,
+                    value=agg_value,
+                    quality_flag=quality_flag,
+                )
+            )
+
+    return AggregationResult(rows=rows, discarded_incomplete=discarded_incomplete)
+
+
+def fetch_open_meteo_with_retry(
+    client: httpx.Client,
+    *,
+    lat: float,
+    lon: float,
+    start_date: date,
+    end_date: date,
+    max_attempts: int = 5,
+) -> dict[str, Any]:
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        "start_date": start_date.isoformat(),
+        "end_date": end_date.isoformat(),
+        "models": "era5_land",
+        "hourly": ",".join(VARIABLE_CONFIG.keys()),
+        "timezone": "GMT",
+    }
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = client.get(OPEN_METEO_ARCHIVE_URL, params=params, timeout=30.0)
+            if response.status_code in (429, 500, 502, 503, 504):
+                if attempt == max_attempts:
+                    response.raise_for_status()
+                sleep_s = (2 ** (attempt - 1)) + random.uniform(0.1, 0.5)
+                logger.warning(
+                    "open_meteo_retry",
+                    extra={"status": response.status_code, "attempt": attempt, "sleep_s": round(sleep_s, 2)},
+                )
+                time.sleep(sleep_s)
+                continue
+
+            response.raise_for_status()
+            return response.json()
+        except httpx.TransportError as exc:
+            if attempt == max_attempts:
+                raise
+            sleep_s = (2 ** (attempt - 1)) + random.uniform(0.1, 0.5)
+            logger.warning(
+                "open_meteo_transport_retry",
+                extra={"error": str(exc), "attempt": attempt, "sleep_s": round(sleep_s, 2)},
+            )
+            time.sleep(sleep_s)
+
+    raise RuntimeError("Unreachable retry state")
+
+
+def load_metrics_specs(conn: Connection) -> dict[str, MetricSpec]:
+    rows = conn.execute(text("SELECT code, unit, min_valid, max_valid FROM metrics")).all()
+    return {
+        row.code: MetricSpec(
+            code=row.code,
+            unit=row.unit,
+            min_valid=float(row.min_valid),
+            max_valid=float(row.max_valid),
+        )
+        for row in rows
+    }
+
+
+def load_sites(conn: Connection, site_code: str | None) -> list[dict[str, Any]]:
+    query = """
+        SELECT id, code, ST_Y(location) AS lat, ST_X(location) AS lon
+        FROM sites
+    """
+    params: dict[str, Any] = {}
+    if site_code:
+        query += " WHERE code = :code"
+        params["code"] = site_code
+    query += " ORDER BY code"
+
+    rows = conn.execute(text(query), params).all()
+    if site_code and not rows:
+        raise GuardError(f"Unknown site_code: {site_code!r}")
+    return [{"id": row.id, "code": row.code, "lat": float(row.lat), "lon": float(row.lon)} for row in rows]
+
+
+def upsert_observations(conn: Connection, site_id: Any, observations: list[DailyObservation]) -> tuple[int, int]:
+    inserted = 0
+    updated = 0
+    stmt = text(
+        """
+        INSERT INTO observations (
+            site_id, source, metric, device_id, observed_at,
+            value, quality_flag, ingest_request_id, ingested_at
+        )
+        VALUES (
+            :site_id, 'daily_pull', :metric, NULL, :observed_at,
+            :value, :quality_flag, NULL, now()
+        )
+        ON CONFLICT ON CONSTRAINT uq_observations_natural_key
+        DO UPDATE SET
+            value = EXCLUDED.value,
+            quality_flag = EXCLUDED.quality_flag,
+            ingested_at = now()
+        RETURNING (xmax = 0) AS is_insert
+        """
+    )
+
+    for obs in observations:
+        is_insert = conn.execute(
+            stmt,
+            {
+                "site_id": site_id,
+                "metric": obs.metric,
+                "observed_at": obs.observed_at,
+                "value": obs.value,
+                "quality_flag": obs.quality_flag,
+            },
+        ).scalar_one()
+        if is_insert:
+            inserted += 1
+        else:
+            updated += 1
+
+    return inserted, updated
+
+
+def run_pull(
+    *,
+    database_url: str,
+    start_date: date,
+    end_date: date,
+    site_code: str | None = None,
+) -> dict[str, int]:
+    engine = create_engine(database_url, future=True)
+    totals = {"inserted": 0, "updated": 0, "discarded": 0}
+
+    with engine.begin() as conn:
+        metrics_specs = load_metrics_specs(conn)
+        sites = load_sites(conn, site_code)
+
+        with httpx.Client() as client:
+            for site in sites:
+                payload = fetch_open_meteo_with_retry(
+                    client,
+                    lat=site["lat"],
+                    lon=site["lon"],
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+                agg = aggregate_hourly_payload(payload, metrics_specs)
+                ins, upd = upsert_observations(conn, site["id"], agg.rows)
+
+                totals["inserted"] += ins
+                totals["updated"] += upd
+                totals["discarded"] += agg.discarded_incomplete
+
+                logger.info(
+                    "site_pull_complete",
+                    extra={
+                        "site_code": site["code"],
+                        "start_date": start_date.isoformat(),
+                        "end_date": end_date.isoformat(),
+                        "inserted": ins,
+                        "updated": upd,
+                        "discarded": agg.discarded_incomplete,
+                    },
+                )
+
+    logger.info("daily_pull_summary", extra=totals)
+    return totals
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+
+    parser = argparse.ArgumentParser(description="Pull ERA5-Land daily soil & weather series from Open-Meteo.")
+    parser.add_argument("--site", default=None, help="Optional single site_code (e.g., fi-joensuu)")
+    parser.add_argument("--start-date", default=None, help="Start date YYYY-MM-DD (UTC)")
+    parser.add_argument("--end-date", default=None, help="End date YYYY-MM-DD (UTC)")
+    args = parser.parse_args()
+
+    database_url = os.environ.get("DATABASE_URL")
+    if not database_url:
+        logger.error("DATABASE_URL environment variable is required")
+        return 1
+
+    today_utc = datetime.now(timezone.utc).date()
+    end_date = date.fromisoformat(args.end_date) if args.end_date else (today_utc - timedelta(days=ERA5_PUBLICATION_LAG_DAYS))
+    start_date = date.fromisoformat(args.start_date) if args.start_date else (end_date - timedelta(days=DEFAULT_TRAILING_DAYS - 1))
+
+    try:
+        run_pull(
+            database_url=database_url,
+            start_date=start_date,
+            end_date=end_date,
+            site_code=args.site,
+        )
+    except Exception:
+        logger.exception("daily_pull_failed")
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

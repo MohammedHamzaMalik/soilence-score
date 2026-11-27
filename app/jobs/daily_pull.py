@@ -52,7 +52,7 @@ UNIT_ALIASES: dict[str, str] = {
 
 
 class GuardError(RuntimeError):
-    """Raised when an external API contract invariant fails."""
+    """Raised when an external API contract or data completeness invariant fails."""
 
 
 class UtcOffsetGuardError(GuardError):
@@ -120,18 +120,20 @@ def aggregate_hourly_payload(
     if not isinstance(hourly, dict) or "time" not in hourly:
         raise GuardError("Missing hourly time series in Open-Meteo response")
 
+    for api_var in VARIABLE_CONFIG:
+        if api_var not in hourly or not isinstance(hourly[api_var], list):
+            raise GuardError(f"Missing variable {api_var!r} in Open-Meteo hourly payload")
+
     times: list[str] = hourly["time"]
     buckets: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
 
     for idx, ts_str in enumerate(times):
-        day_key = ts_str[:10]  # YYYY-MM-DD in GMT
+        day_key = ts_str[:10]
+        day_bucket = buckets[day_key]  # Ensure all-null days still register for discard counting
         for api_var in VARIABLE_CONFIG:
-            series = hourly.get(api_var)
-            if series is None or idx >= len(series):
-                continue
-            val = series[idx]
-            if val is not None:
-                buckets[day_key][api_var].append(float(val))
+            series = hourly[api_var]
+            if idx < len(series) and series[idx] is not None:
+                day_bucket[api_var].append(float(series[idx]))
 
     rows: list[DailyObservation] = []
     discarded_incomplete = 0
@@ -158,6 +160,9 @@ def aggregate_hourly_payload(
                     quality_flag=quality_flag,
                 )
             )
+
+    if not rows:
+        raise GuardError("Zero usable observations aggregated from payload")
 
     return AggregationResult(rows=rows, discarded_incomplete=discarded_incomplete)
 
@@ -189,8 +194,10 @@ def fetch_open_meteo_with_retry(
                     response.raise_for_status()
                 sleep_s = (2 ** (attempt - 1)) + random.uniform(0.1, 0.5)
                 logger.warning(
-                    "open_meteo_retry",
-                    extra={"status": response.status_code, "attempt": attempt, "sleep_s": round(sleep_s, 2)},
+                    "open_meteo_retry status=%d attempt=%d sleep_s=%.2f",
+                    response.status_code,
+                    attempt,
+                    sleep_s,
                 )
                 time.sleep(sleep_s)
                 continue
@@ -202,8 +209,10 @@ def fetch_open_meteo_with_retry(
                 raise
             sleep_s = (2 ** (attempt - 1)) + random.uniform(0.1, 0.5)
             logger.warning(
-                "open_meteo_transport_retry",
-                extra={"error": str(exc), "attempt": attempt, "sleep_s": round(sleep_s, 2)},
+                "open_meteo_transport_retry error=%s attempt=%d sleep_s=%.2f",
+                exc,
+                attempt,
+                sleep_s,
             )
             time.sleep(sleep_s)
 
@@ -240,9 +249,12 @@ def load_sites(conn: Connection, site_code: str | None) -> list[dict[str, Any]]:
     return [{"id": row.id, "code": row.code, "lat": float(row.lat), "lon": float(row.lon)} for row in rows]
 
 
-def upsert_observations(conn: Connection, site_id: Any, observations: list[DailyObservation]) -> tuple[int, int]:
+def upsert_observations(
+    conn: Connection, site_id: Any, observations: list[DailyObservation]
+) -> tuple[int, int, int]:
     inserted = 0
     updated = 0
+    unchanged = 0
     stmt = text(
         """
         INSERT INTO observations (
@@ -258,6 +270,8 @@ def upsert_observations(conn: Connection, site_id: Any, observations: list[Daily
             value = EXCLUDED.value,
             quality_flag = EXCLUDED.quality_flag,
             ingested_at = now()
+        WHERE observations.value IS DISTINCT FROM EXCLUDED.value
+           OR observations.quality_flag IS DISTINCT FROM EXCLUDED.quality_flag
         RETURNING (xmax = 0) AS is_insert
         """
     )
@@ -272,58 +286,81 @@ def upsert_observations(conn: Connection, site_id: Any, observations: list[Daily
                 "value": obs.value,
                 "quality_flag": obs.quality_flag,
             },
-        ).scalar_one()
-        if is_insert:
+        ).scalar_one_or_none()
+        if is_insert is True:
             inserted += 1
-        else:
+        elif is_insert is False:
             updated += 1
+        else:
+            unchanged += 1
 
-    return inserted, updated
+    return inserted, updated, unchanged
 
 
 def run_pull(
     *,
     database_url: str,
-    start_date: date,
-    end_date: date,
+    date_windows: list[tuple[date, date]],
     site_code: str | None = None,
-) -> dict[str, int]:
-    engine = create_engine(database_url, future=True)
-    totals = {"inserted": 0, "updated": 0, "discarded": 0}
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, Any]:
+    engine = create_engine(database_url, pool_pre_ping=True, future=True)
+    totals: dict[str, Any] = {"inserted": 0, "updated": 0, "unchanged": 0, "discarded": 0, "failed_sites": []}
 
-    with engine.begin() as conn:
+    with engine.connect() as conn:
         metrics_specs = load_metrics_specs(conn)
         sites = load_sites(conn, site_code)
 
-        with httpx.Client() as client:
-            for site in sites:
-                payload = fetch_open_meteo_with_retry(
-                    client,
-                    lat=site["lat"],
-                    lon=site["lon"],
-                    start_date=start_date,
-                    end_date=end_date,
-                )
-                agg = aggregate_hourly_payload(payload, metrics_specs)
-                ins, upd = upsert_observations(conn, site["id"], agg.rows)
+    with httpx.Client(transport=transport) as client:
+        for site in sites:
+            try:
+                site_rows: list[DailyObservation] = []
+                site_discarded = 0
+                for win_start, win_end in date_windows:
+                    payload = fetch_open_meteo_with_retry(
+                        client,
+                        lat=site["lat"],
+                        lon=site["lon"],
+                        start_date=win_start,
+                        end_date=win_end,
+                    )
+                    agg = aggregate_hourly_payload(payload, metrics_specs)
+                    site_rows.extend(agg.rows)
+                    site_discarded += agg.discarded_incomplete
+
+                with engine.begin() as write_conn:
+                    ins, upd, unch = upsert_observations(write_conn, site["id"], site_rows)
 
                 totals["inserted"] += ins
                 totals["updated"] += upd
-                totals["discarded"] += agg.discarded_incomplete
+                totals["unchanged"] += unch
+                totals["discarded"] += site_discarded
 
                 logger.info(
-                    "site_pull_complete",
-                    extra={
-                        "site_code": site["code"],
-                        "start_date": start_date.isoformat(),
-                        "end_date": end_date.isoformat(),
-                        "inserted": ins,
-                        "updated": upd,
-                        "discarded": agg.discarded_incomplete,
-                    },
+                    "site_pull_complete site=%s windows=%d inserted=%d updated=%d unchanged=%d discarded=%d",
+                    site["code"],
+                    len(date_windows),
+                    ins,
+                    upd,
+                    unch,
+                    site_discarded,
                 )
+            except Exception as exc:
+                totals["failed_sites"].append(site["code"])
+                logger.exception("site_pull_failed site=%s error=%s", site["code"], exc)
 
-    logger.info("daily_pull_summary", extra=totals)
+    logger.info(
+        "daily_pull_summary inserted=%d updated=%d unchanged=%d discarded=%d failed=%d",
+        totals["inserted"],
+        totals["updated"],
+        totals["unchanged"],
+        totals["discarded"],
+        len(totals["failed_sites"]),
+    )
+
+    if totals["failed_sites"]:
+        raise RuntimeError(f"Daily pull failed for sites: {', '.join(totals['failed_sites'])}")
+
     return totals
 
 
@@ -334,6 +371,11 @@ def main() -> int:
     parser.add_argument("--site", default=None, help="Optional single site_code (e.g., fi-joensuu)")
     parser.add_argument("--start-date", default=None, help="Start date YYYY-MM-DD (UTC)")
     parser.add_argument("--end-date", default=None, help="End date YYYY-MM-DD (UTC)")
+    parser.add_argument(
+        "--baseline",
+        action="store_true",
+        help="Pull May 15 - Sep 15 for years 2016-2025 (one request per year per site)",
+    )
     args = parser.parse_args()
 
     database_url = os.environ.get("DATABASE_URL")
@@ -341,15 +383,26 @@ def main() -> int:
         logger.error("DATABASE_URL environment variable is required")
         return 1
 
-    today_utc = datetime.now(timezone.utc).date()
-    end_date = date.fromisoformat(args.end_date) if args.end_date else (today_utc - timedelta(days=ERA5_PUBLICATION_LAG_DAYS))
-    start_date = date.fromisoformat(args.start_date) if args.start_date else (end_date - timedelta(days=DEFAULT_TRAILING_DAYS - 1))
+    if args.baseline:
+        date_windows = [(date(yr, 5, 15), date(yr, 9, 15)) for yr in range(2016, 2026)]
+    else:
+        today_utc = datetime.now(timezone.utc).date()
+        end_date = (
+            date.fromisoformat(args.end_date)
+            if args.end_date
+            else (today_utc - timedelta(days=ERA5_PUBLICATION_LAG_DAYS))
+        )
+        start_date = (
+            date.fromisoformat(args.start_date)
+            if args.start_date
+            else (end_date - timedelta(days=DEFAULT_TRAILING_DAYS - 1))
+        )
+        date_windows = [(start_date, end_date)]
 
     try:
         run_pull(
             database_url=database_url,
-            start_date=start_date,
-            end_date=end_date,
+            date_windows=date_windows,
             site_code=args.site,
         )
     except Exception:

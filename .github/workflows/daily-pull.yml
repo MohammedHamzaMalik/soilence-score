@@ -1,5 +1,8 @@
 name: Daily ERA5-Land Pull
 
+permissions:
+  contents: read
+
 on:
   schedule:
     - cron: "15 6 * * *"
@@ -21,19 +24,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
 
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run trailing 14-day Open-Meteo pull
+      - name: Run pull
         env:
           DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
         run: |
-          ARGS=""
-          if [ -n "${{ github.event.inputs.start_date }}" ]; then
-            ARGS="$ARGS --start-date ${{ github.event.inputs.start_date }}"
-          fi
-          if [ -n "${{ github.event.inputs.end_date }}" ]; then
-            ARGS="$ARGS --end-date ${{ github.event.inputs.end_date }}"
-          fi
-          python -m app.jobs.daily_pull $ARGS
+          ARGS=()
+          [ -n "$START_DATE" ] && ARGS+=(--start-date "$START_DATE")
+          [ -n "$END_DATE" ] && ARGS+=(--end-date "$END_DATE")
+          python -m app.jobs.daily_pull "${ARGS[@]}"

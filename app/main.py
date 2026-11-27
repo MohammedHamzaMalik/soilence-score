@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import logging
@@ -69,9 +69,16 @@ def _canonical_request_hash(payload: ReadingsPayload) -> str:
 
 
 @app.get("/health")
-def health(db: Session = Depends(get_db)) -> dict[str, str]:
-    db.execute(text("SELECT 1"))
+def health() -> dict[str, str]:
+    """Liveness-only check for cron-job.org; never touches Neon so compute stays scaled to zero."""
     return {"status": "ok"}
+
+
+@app.get("/health/db")
+def health_db(db: Session = Depends(get_db)) -> dict[str, str]:
+    """On-demand database readiness check (do not schedule)."""
+    db.execute(text("SELECT 1"))
+    return {"status": "ok", "db": "connected"}
 
 
 @app.get("/sites")
@@ -107,9 +114,17 @@ def list_sites(db: Session = Depends(get_db)) -> dict[str, Any]:
 def site_scores(
     site_code: str = Query(..., min_length=1, max_length=32),
     weeks: int = Query(default=12, ge=1, le=52),
+    start_date: date | None = Query(default=None),
+    end_date: date | None = Query(default=None),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    scores = get_site_weekly_scores(db, site_code=site_code, limit_weeks=weeks)
+    scores = get_site_weekly_scores(
+        db,
+        site_code=site_code,
+        limit_weeks=weeks,
+        start_date=start_date,
+        end_date=end_date,
+    )
     if not scores:
         exists = db.execute(text("SELECT 1 FROM sites WHERE code = :c"), {"c": site_code}).first()
         if not exists:

@@ -255,7 +255,13 @@ def _build_rolling_7day_baselines(
     return moist_windows, precip_windows
 
 
-def get_site_weekly_scores(db: Session, site_code: str, limit_weeks: int = 12) -> list[dict[str, Any]]:
+def get_site_weekly_scores(
+    db: Session,
+    site_code: str,
+    limit_weeks: int = 12,
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> list[dict[str, Any]]:
     site = db.execute(
         text("SELECT id, code, name FROM sites WHERE code = :code"),
         {"code": site_code},
@@ -263,27 +269,36 @@ def get_site_weekly_scores(db: Session, site_code: str, limit_weeks: int = 12) -
     if not site:
         return []
 
-    rows = db.execute(
-        text(
-            """
-            SELECT
-                source,
-                metric,
-                (observed_at AT TIME ZONE 'UTC')::date AS day,
-                AVG(value) AS value,
-                MIN(quality_flag) AS quality_flag
-            FROM observations
-            WHERE site_id = :site_id
-              AND source IN ('daily_pull', 'sentinel_eo')
-              AND quality_flag IN ('OK', 'STALE_INGEST')
-              AND observed_at >= TIMESTAMPTZ '2026-01-01 00:00:00+00'
-            GROUP BY source, metric, (observed_at AT TIME ZONE 'UTC')::date
-            ORDER BY day ASC
-            """
-        ),
-        {"site_id": site.id},
-    ).all()
+    query = """
+        SELECT
+            source,
+            metric,
+            (observed_at AT TIME ZONE 'UTC')::date AS day,
+            AVG(value) AS value,
+            MIN(quality_flag) AS quality_flag
+        FROM observations
+        WHERE site_id = :site_id
+          AND source IN ('daily_pull', 'sentinel_eo')
+          AND quality_flag IN ('OK', 'STALE_INGEST')
+    """
+    params: dict[str, Any] = {"site_id": site.id}
 
+    if start_date is not None:
+        query += " AND observed_at >= :start_ts"
+        params["start_ts"] = f"{start_date.isoformat()}T00:00:00+00:00"
+    else:
+        query += " AND observed_at >= TIMESTAMPTZ '2026-01-01 00:00:00+00'"
+
+    if end_date is not None:
+        query += " AND observed_at <= :end_ts"
+        params["end_ts"] = f"{end_date.isoformat()}T23:59:59+00:00"
+
+    query += """
+        GROUP BY source, metric, (observed_at AT TIME ZONE 'UTC')::date
+        ORDER BY day ASC
+    """
+
+    rows = db.execute(text(query), params).all()
     if not rows:
         return []
 
@@ -305,12 +320,14 @@ def get_site_weekly_scores(db: Session, site_code: str, limit_weeks: int = 12) -
         {"site_id": site.id},
     ).all()
 
-    moist_windows, precip_windows = _build_rolling_7day_baselines(baseline_rows)
-
     results: list[dict[str, Any]] = []
     for ws in week_starts:
         we = ws + timedelta(days=6)
         target_doy = (ws + timedelta(days=3)).timetuple().tm_yday
+
+        # Exclude target year so historical validation (e.g. July 2018) is out-of-sample
+        filtered_baseline = [b for b in baseline_rows if b.day.year != ws.year]
+        moist_windows, precip_windows = _build_rolling_7day_baselines(filtered_baseline)
 
         base_moist = [val for doy, val in moist_windows if _doy_distance(doy, target_doy) <= 7]
         base_precip = [val for doy, val in precip_windows if _doy_distance(doy, target_doy) <= 7]

@@ -4,10 +4,12 @@ on:
   push:
     branches: [main]
     paths:
-      - 'frontend/**'
+      - "frontend/**"
+      - ".github/workflows/deploy-frontend.yml"
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
   pages: write
   id-token: write
 
@@ -28,4 +30,4 @@ jobs:
         with:
           path: frontend/
       - id: deployment
-        uses: actions/deploy-pages@v4   
+        uses: actions/deploy-pages@v4

@@ -312,6 +312,57 @@ def upsert_observations(
 
     return inserted, updated, unchanged
 
+def verify_completeness(database_url: str) -> None:
+    """Fails with GuardError if any (site, metric) series has fewer or more than expected rows."""
+    engine = create_engine(database_url, pool_pre_ping=True, future=True)
+    checks = [
+        (
+            "baseline_2016_2025",
+            1240,
+            """
+            SELECT s.code, m.metric, COUNT(o.id) AS n
+            FROM sites s
+            CROSS JOIN (VALUES ('soil_moisture_0_7cm'),('soil_temp_c'),('precip_mm')) m(metric)
+            LEFT JOIN observations o ON o.site_id = s.id AND o.metric = m.metric
+              AND o.source = 'daily_pull'
+              AND o.observed_at >= TIMESTAMPTZ '2016-01-01 00:00:00+00'
+              AND o.observed_at < TIMESTAMPTZ '2026-01-01 00:00:00+00'
+            GROUP BY 1, 2
+            HAVING COUNT(o.id) <> 1240
+            ORDER BY 1, 2
+            """,
+        ),
+        (
+            "summer_2026",
+            92,
+            """
+            SELECT s.code, m.metric, COUNT(o.id) AS n
+            FROM sites s
+            CROSS JOIN (VALUES ('soil_moisture_0_7cm'),('soil_temp_c'),('precip_mm')) m(metric)
+            LEFT JOIN observations o ON o.site_id = s.id AND o.metric = m.metric
+              AND o.source = 'daily_pull'
+              AND o.observed_at >= TIMESTAMPTZ '2026-06-01 00:00:00+00'
+              AND o.observed_at <= TIMESTAMPTZ '2026-08-31 23:59:59+00'
+            GROUP BY 1, 2
+            HAVING COUNT(o.id) <> 92
+            ORDER BY 1, 2
+            """,
+        ),
+    ]
+
+    failures: list[str] = []
+    with engine.connect() as conn:
+        for period_name, expected, sql in checks:
+            bad_rows = conn.execute(text(sql)).all()
+            for row in bad_rows:
+                failures.append(f"{period_name} {row.code} {row.metric}: got {row.n}, expected {expected}")
+
+    if failures:
+        for msg in failures:
+            logger.error("completeness_gate_failed %s", msg)
+        raise GuardError(f"Completeness gate failed ({len(failures)} short series)")
+
+    logger.info("completeness_gate_passed baseline=1240x24 summer_2026=92x24")
 
 def run_pull(
     *,
@@ -392,6 +443,11 @@ def main() -> int:
         action="store_true",
         help="Pull May 15 - Sep 15 for years 2016-2025 (one request per year per site)",
     )
+    parser.add_argument(
+        "--verify-completeness",
+        action="store_true",
+        help="Verify all 24 site-metric series have 1240 baseline rows and 92 summer_2026 rows",
+    )
     args = parser.parse_args()
 
     database_url = os.environ.get("DATABASE_URL")
@@ -416,6 +472,9 @@ def main() -> int:
         date_windows = [(start_date, end_date)]
 
     try:
+        if args.verify_completeness:
+            verify_completeness(database_url)
+            return 0
         run_pull(
             database_url=database_url,
             date_windows=date_windows,

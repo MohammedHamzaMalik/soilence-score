@@ -9,6 +9,8 @@ from sqlalchemy.orm import Session
 
 SCORE_PARAMS: dict[str, Any] = {
     "min_baseline_samples": 30,
+    "min_usable_days": 4,
+    "required_precip_days": 7,
     "max_frozen_days": 3,
     "frozen_temp_threshold_c": 0.0,
     "optimal_moisture_pct": 55.0,
@@ -67,6 +69,7 @@ def compute_weekly_score_from_series(
 
     days = [week_start + timedelta(days=offset) for offset in range(7)]
     frozen_days = 0
+    usable_days = 0
     unfrozen_moisture: list[float] = []
     precip_days: list[float] = []
     temp_days: list[float] = []
@@ -76,6 +79,8 @@ def compute_weekly_score_from_series(
         moist = by_day_metric.get((d, "soil_moisture_0_7cm"))
         precip = by_day_metric.get((d, "precip_mm"))
 
+        if temp is not None or moist is not None or precip is not None:
+            usable_days += 1
         if temp is not None:
             temp_days.append(temp)
         if precip is not None:
@@ -90,10 +95,10 @@ def compute_weekly_score_from_series(
     expected_slots = 21  # 7 days * 3 core metrics
     usable_slots = len(unfrozen_moisture) + len(temp_days) + len(precip_days)
     obs_completeness = min(1.0, usable_slots / expected_slots)
-    baseline_completeness = min(
-        1.0,
-        min(len(baseline_weekly_moisture), len(baseline_weekly_precip)) / SCORE_PARAMS["min_baseline_samples"],
-    )
+
+    moist_base_factor = min(1.0, len(baseline_weekly_moisture) / SCORE_PARAMS["min_baseline_samples"])
+    precip_base_factor = min(1.0, len(baseline_weekly_precip) / SCORE_PARAMS["min_baseline_samples"])
+    baseline_completeness = (moist_base_factor + precip_base_factor) / 2.0
     confidence = round(obs_completeness * baseline_completeness, 2)
 
     if frozen_days > SCORE_PARAMS["max_frozen_days"]:
@@ -108,61 +113,51 @@ def compute_weekly_score_from_series(
             components={"reason": "frozen_period", "frozen_days": frozen_days},
         )
 
+    if usable_days < SCORE_PARAMS["min_usable_days"]:
+        return WeeklySiteScore(
+            site_code=site_code,
+            site_name=site_name,
+            week_start=week_start.isoformat(),
+            score=None,
+            confidence=confidence,
+            source_used="daily_pull",
+            frozen_days_excluded=frozen_days,
+            components={"reason": "partial_week", "usable_days": usable_days},
+        )
+
     base_weights = (
         dict(SCORE_PARAMS["weights_4_metric"]) if ndvi_values else dict(SCORE_PARAMS["weights_3_metric"])
     )
     subscores: dict[str, float] = {}
     components_missing: list[str] = []
 
-    # 1. Moisture percentile (rolling 7-day baseline)
+    # 1. Moisture percentile (rolling 7-day baseline; missing obs or small baseline drops component)
     moist_pct: float | None = None
     if unfrozen_moisture:
         mean_moist = sum(unfrozen_moisture) / len(unfrozen_moisture)
         moist_pct = _percentile_rank(mean_moist, baseline_weekly_moisture)
-        if moist_pct is None:
-            return WeeklySiteScore(
-                site_code=site_code,
-                site_name=site_name,
-                week_start=week_start.isoformat(),
-                score=None,
-                confidence=confidence,
-                source_used="daily_pull",
-                frozen_days_excluded=frozen_days,
-                components={
-                    "reason": "insufficient_baseline",
-                    "baseline_samples": len(baseline_weekly_moisture),
-                },
+        if moist_pct is not None:
+            subscores["moisture"] = max(
+                0.0,
+                100.0 - abs(moist_pct - SCORE_PARAMS["optimal_moisture_pct"]) * SCORE_PARAMS["moisture_slope"],
             )
-        subscores["moisture"] = max(
-            0.0,
-            100.0 - abs(moist_pct - SCORE_PARAMS["optimal_moisture_pct"]) * SCORE_PARAMS["moisture_slope"],
-        )
+        else:
+            components_missing.append("moisture")
     else:
         components_missing.append("moisture")
 
-    # 2. Precipitation adequacy (rolling 7-day baseline)
+    # 2. Precipitation adequacy (requires all 7 days + >=30 baseline samples; otherwise drops component)
     precip_pct: float | None = None
-    if precip_days:
+    if len(precip_days) == SCORE_PARAMS["required_precip_days"]:
         weekly_precip = sum(precip_days)
         precip_pct = _percentile_rank(weekly_precip, baseline_weekly_precip)
-        if precip_pct is None:
-            return WeeklySiteScore(
-                site_code=site_code,
-                site_name=site_name,
-                week_start=week_start.isoformat(),
-                score=None,
-                confidence=confidence,
-                source_used="daily_pull",
-                frozen_days_excluded=frozen_days,
-                components={
-                    "reason": "insufficient_baseline",
-                    "baseline_samples": len(baseline_weekly_precip),
-                },
+        if precip_pct is not None:
+            subscores["precip"] = max(
+                0.0,
+                100.0 - abs(precip_pct - SCORE_PARAMS["optimal_precip_pct"]) * SCORE_PARAMS["precip_slope"],
             )
-        subscores["precip"] = max(
-            0.0,
-            100.0 - abs(precip_pct - SCORE_PARAMS["optimal_precip_pct"]) * SCORE_PARAMS["precip_slope"],
-        )
+        else:
+            components_missing.append("precip")
     else:
         components_missing.append("precip")
 
@@ -215,6 +210,7 @@ def compute_weekly_score_from_series(
         source_used="daily_pull",
         frozen_days_excluded=frozen_days,
         components={
+            "usable_days": usable_days,
             "moisture_percentile": moist_pct,
             "moisture_subscore": round(subscores["moisture"], 1) if "moisture" in subscores else None,
             "precip_percentile": precip_pct,
@@ -325,7 +321,6 @@ def get_site_weekly_scores(
         we = ws + timedelta(days=6)
         target_doy = (ws + timedelta(days=3)).timetuple().tm_yday
 
-        # Exclude target year so historical validation (e.g. July 2018) is out-of-sample
         filtered_baseline = [b for b in baseline_rows if b.day.year != ws.year]
         moist_windows, precip_windows = _build_rolling_7day_baselines(filtered_baseline)
 

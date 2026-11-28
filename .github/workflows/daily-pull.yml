@@ -41,3 +41,8 @@ jobs:
           [ -n "$START_DATE" ] && ARGS+=(--start-date "$START_DATE")
           [ -n "$END_DATE" ] && ARGS+=(--end-date "$END_DATE")
           python -m app.jobs.daily_pull "${ARGS[@]}"
+
+      - name: Verify dataset completeness gate
+        env:
+          DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+        run: python -m app.jobs.daily_pull --verify-completeness

@@ -12,12 +12,13 @@ from app.scoring import (
 def _week_rows(
     week_start: date,
     *,
+    num_days: int = 7,
     moisture: float = 0.25,
     precip: float = 2.0,
     temp: float = 15.0,
 ) -> list[dict]:
     rows = []
-    for offset in range(7):
+    for offset in range(num_days):
         d = week_start + timedelta(days=offset)
         rows.extend(
             [
@@ -29,7 +30,7 @@ def _week_rows(
     return rows
 
 
-def test_1_empty_or_small_baseline_returns_none():
+def test_1_small_baseline_drops_components_and_lowers_confidence():
     ws = date(2026, 7, 13)
     res = compute_weekly_score_from_series(
         site_code="fi-joensuu",
@@ -40,8 +41,9 @@ def test_1_empty_or_small_baseline_returns_none():
         baseline_weekly_precip=[14.0] * (SCORE_PARAMS["min_baseline_samples"] - 1),
         ndvi_values=[],
     )
-    assert res.score is None
-    assert res.components["reason"] == "insufficient_baseline"
+    assert res.score == pytest.approx(100.0)
+    assert res.components["components_missing"] == ["moisture", "precip"]
+    assert res.confidence < 1.0
 
 
 def test_2_frozen_week_four_or_more_days_returns_none():
@@ -49,7 +51,7 @@ def test_2_frozen_week_four_or_more_days_returns_none():
     rows = []
     for offset in range(7):
         d = ws + timedelta(days=offset)
-        temp_val = -2.5 if offset < 4 else 2.0  # 4 frozen days
+        temp_val = -2.5 if offset < 4 else 2.0
         rows.extend(
             [
                 {"day": d, "metric": "soil_moisture_0_7cm", "value": 0.12, "quality_flag": "OK"},
@@ -74,9 +76,8 @@ def test_2_frozen_week_four_or_more_days_returns_none():
 
 def test_3_median_week_lands_near_50th_percentile():
     ws = date(2026, 7, 13)
-    # 61 baseline weekly values centered around 0.25 m3/m3 and 14.0 mm/week
-    base_moist = [0.10 + i * 0.005 for i in range(61)]  # median = 0.25
-    base_precip = [float(i) * 0.5 for i in range(57)]   # median = 14.0
+    base_moist = [0.10 + i * 0.005 for i in range(61)]
+    base_precip = [float(i) * 0.5 for i in range(57)]
 
     res = compute_weekly_score_from_series(
         site_code="fi-joensuu",
@@ -130,33 +131,42 @@ def test_4_monotonicity_drier_and_less_rain_score_lower():
     assert less_rain_week.score < median_week.score
 
 
-def test_5_missing_component_drops_and_reweights_without_neutral_fallback():
-    ws = date(2026, 7, 13)
+def test_5_partial_week_under_4_days_returns_none_and_6_days_drops_precip():
+    ws = date(2026, 8, 31)
     base_moist = [0.10 + i * 0.005 for i in range(61)]
     base_precip = [float(i) * 0.5 for i in range(57)]
 
-    # Omit precip_mm entirely for the week
-    rows = [r for r in _week_rows(ws, moisture=0.25, temp=15.0) if r["metric"] != "precip_mm"]
-
-    res = compute_weekly_score_from_series(
+    # 2 usable days -> partial_week
+    res_2d = compute_weekly_score_from_series(
         site_code="fi-joensuu",
         site_name="Grid cell at Joensuu",
         week_start=ws,
-        reanalysis_rows=rows,
+        reanalysis_rows=_week_rows(ws, num_days=2),
         baseline_weekly_moisture=base_moist,
         baseline_weekly_precip=base_precip,
         ndvi_values=[],
     )
-    assert res.score is not None
-    assert "precip" in res.components["components_missing"]
-    assert res.components["precip_subscore"] is None
-    assert res.confidence < 1.0
+    assert res_2d.score is None
+    assert res_2d.components["reason"] == "partial_week"
+
+    # 5 usable days -> scored, but precip dropped because < 7 days
+    res_5d = compute_weekly_score_from_series(
+        site_code="fi-joensuu",
+        site_name="Grid cell at Joensuu",
+        week_start=ws,
+        reanalysis_rows=_week_rows(ws, num_days=5),
+        baseline_weekly_moisture=base_moist,
+        baseline_weekly_precip=base_precip,
+        ndvi_values=[],
+    )
+    assert res_5d.score is not None
+    assert "precip" in res_5d.components["components_missing"]
+    assert res_5d.components["precip_percentile"] is None
 
 
 def test_6_out_of_range_row_excluded_from_daily_average(db_session):
     site_id = db_session.execute(text("SELECT id FROM sites WHERE code = 'fi-joensuu'")).scalar_one()
 
-    # Seed 40 baseline days in July 2020-2024 so rolling 7-day baseline >= 30
     for yr in range(2020, 2025):
         for day_num in range(5, 25):
             db_session.execute(
@@ -172,7 +182,6 @@ def test_6_out_of_range_row_excluded_from_daily_average(db_session):
                 {"sid": site_id, "ts": f"{yr}-07-{day_num:02d}T00:00:00Z"},
             )
 
-    # Insert target week (2026-07-13..19) plus an OUT_OF_RANGE sensor/pull outlier on 2026-07-13
     for day_num in range(13, 20):
         db_session.execute(
             text(

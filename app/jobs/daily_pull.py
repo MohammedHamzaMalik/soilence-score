@@ -164,6 +164,12 @@ def aggregate_hourly_payload(
     if not rows:
         raise GuardError("Zero usable observations aggregated from payload")
 
+    if len(buckets) > 1:
+        produced_metrics = {r.metric for r in rows}
+        for cfg in VARIABLE_CONFIG.values():
+            if cfg["metric"] not in produced_metrics:
+                raise GuardError(f"Zero usable rows produced for metric {cfg['metric']!r}")
+
     return AggregationResult(rows=rows, discarded_incomplete=discarded_incomplete)
 
 
@@ -176,47 +182,57 @@ def fetch_open_meteo_with_retry(
     end_date: date,
     max_attempts: int = 5,
 ) -> dict[str, Any]:
-    params = {
-        "latitude": lat,
-        "longitude": lon,
-        "start_date": start_date.isoformat(),
-        "end_date": end_date.isoformat(),
-        "models": "era5_land",
-        "hourly": ",".join(VARIABLE_CONFIG.keys()),
-        "timezone": "GMT",
-    }
-
-    for attempt in range(1, max_attempts + 1):
-        try:
-            response = client.get(OPEN_METEO_ARCHIVE_URL, params=params, timeout=30.0)
-            if response.status_code in (429, 500, 502, 503, 504):
+    def _get_model(model_name: str, hourly_vars: list[str]) -> dict[str, Any]:
+        params = {
+            "latitude": lat,
+            "longitude": lon,
+            "start_date": start_date.isoformat(),
+            "end_date": end_date.isoformat(),
+            "models": model_name,
+            "hourly": ",".join(hourly_vars),
+            "timezone": "GMT",
+        }
+        for attempt in range(1, max_attempts + 1):
+            try:
+                response = client.get(OPEN_METEO_ARCHIVE_URL, params=params, timeout=30.0)
+                if response.status_code in (429, 500, 502, 503, 504):
+                    if attempt == max_attempts:
+                        response.raise_for_status()
+                    sleep_s = (2 ** (attempt - 1)) + random.uniform(0.1, 0.5)
+                    logger.warning(
+                        "open_meteo_retry model=%s status=%d attempt=%d sleep_s=%.2f",
+                        model_name,
+                        response.status_code,
+                        attempt,
+                        sleep_s,
+                    )
+                    time.sleep(sleep_s)
+                    continue
+                response.raise_for_status()
+                return response.json()
+            except httpx.TransportError as exc:
                 if attempt == max_attempts:
-                    response.raise_for_status()
+                    raise
                 sleep_s = (2 ** (attempt - 1)) + random.uniform(0.1, 0.5)
                 logger.warning(
-                    "open_meteo_retry status=%d attempt=%d sleep_s=%.2f",
-                    response.status_code,
+                    "open_meteo_transport_retry model=%s error=%s attempt=%d sleep_s=%.2f",
+                    model_name,
+                    exc,
                     attempt,
                     sleep_s,
                 )
                 time.sleep(sleep_s)
-                continue
+        raise RuntimeError("Unreachable retry state")
 
-            response.raise_for_status()
-            return response.json()
-        except httpx.TransportError as exc:
-            if attempt == max_attempts:
-                raise
-            sleep_s = (2 ** (attempt - 1)) + random.uniform(0.1, 0.5)
-            logger.warning(
-                "open_meteo_transport_retry error=%s attempt=%d sleep_s=%.2f",
-                exc,
-                attempt,
-                sleep_s,
-            )
-            time.sleep(sleep_s)
+    soil_payload = _get_model("era5_land", ["soil_moisture_0_to_7cm", "soil_temperature_0_to_7cm"])
+    precip_payload = _get_model("era5", ["precipitation"])
 
-    raise RuntimeError("Unreachable retry state")
+    if soil_payload.get("utc_offset_seconds") != 0 or precip_payload.get("utc_offset_seconds") != 0:
+        raise UtcOffsetGuardError("Non-zero utc_offset_seconds in Open-Meteo response")
+
+    soil_payload["hourly_units"]["precipitation"] = precip_payload["hourly_units"]["precipitation"]
+    soil_payload["hourly"]["precipitation"] = precip_payload["hourly"]["precipitation"]
+    return soil_payload
 
 
 def load_metrics_specs(conn: Connection) -> dict[str, MetricSpec]:

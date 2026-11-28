@@ -5,15 +5,17 @@ permissions:
 
 on:
   schedule:
-    - cron: "15 6 * * *"
+    - cron: "0 6 * * *"
   workflow_dispatch:
     inputs:
       start_date:
-        description: "Optional backfill start date (YYYY-MM-DD)"
-        required: false
+        description: "Start date (YYYY-MM-DD)"
+        required: true
+        default: "2026-08-20"
       end_date:
-        description: "Optional backfill end date (YYYY-MM-DD)"
-        required: false
+        description: "End date (YYYY-MM-DD)"
+        required: true
+        default: "2026-08-31"
 
 jobs:
   pull:

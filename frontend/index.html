@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Soilence — Conditions Index (Prototype)</title>
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <style>
+    :root {
+      --bg: #f6f8f7;
+      --card: #ffffff;
+      --text: #18221e;
+      --muted: #52635c;
+      --border: #d8e1dd;
+      --accent: #1f6f54;
+      --warn-bg: #fff8e6;
+      --warn-border: #e6c36a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      background: var(--card);
+      border-bottom: 1px solid var(--border);
+      padding: 1rem 1.5rem;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 1.2rem;
+    }
+    .badge {
+      display: inline-block;
+      font-size: 0.75rem;
+      font-weight: 600;
+      padding: 0.2rem 0.55rem;
+      border-radius: 999px;
+      background: #e3f1ec;
+      color: var(--accent);
+      margin-left: 0.5rem;
+      vertical-align: middle;
+    }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    select {
+      padding: 0.45rem 0.75rem;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: #fff;
+      font-size: 0.95rem;
+    }
+    #status-banner {
+      margin: 1rem 1.5rem 0;
+      padding: 0.75rem 1rem;
+      border-radius: 8px;
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      font-size: 0.9rem;
+    }
+    #status-banner.hidden { display: none; }
+    #status-banner.error {
+      background: #fdecea;
+      border-color: #e5989b;
+      color: #7f1d1d;
+    }
+    main {
+      max-width: 1200px;
+      margin: 1rem auto;
+      padding: 0 1.5rem;
+      display: grid;
+      grid-template-columns: 1fr 1.2fr;
+      gap: 1.25rem;
+    }
+    @media (max-width: 860px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem;
+    }
+    .card h2 {
+      margin: 0 0 0.75rem;
+      font-size: 1rem;
+    }
+    #map {
+      height: 410px;
+      width: 100%;
+      border-radius: 8px;
+    }
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 0.65rem;
+      margin-bottom: 1rem;
+    }
+    .stat {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.65rem;
+    }
+    .stat-label {
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+    .stat-value {
+      font-size: 1.15rem;
+      font-weight: 700;
+      margin-top: 0.15rem;
+    }
+    .chart-wrap {
+      position: relative;
+      height: 260px;
+    }
+    .note {
+      margin-top: 0.75rem;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+    footer {
+      max-width: 1200px;
+      margin: 1.5rem auto 2rem;
+      padding: 1rem 1.5rem 0;
+      border-top: 1px solid var(--border);
+      font-size: 0.82rem;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+    footer a { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Soilence — Conditions Index <span class="badge">Prototype</span></h1>
+    </div>
+    <div class="controls">
+      <label for="site-select"><strong>Site:</strong></label>
+      <select id="site-select" disabled>
+        <option>Loading sites...</option>
+      </select>
+    </div>
+  </header>
+
+  <div id="status-banner">
+    Waking up API on Render free tier (cold starts can take up to 60 seconds)...
+  </div>
+
+  <main>
+    <section class="card">
+      <h2>Monitored Grid Cells (~9 km ERA5-Land)</h2>
+      <div id="map"></div>
+      <p class="note">
+        Click any marker or use the selector to inspect weekly site-relative anomaly scores.
+      </p>
+    </section>
+
+    <section class="card">
+      <h2 id="panel-title">Weekly Conditions Index (0–100)</h2>
+      <div class="metrics-grid">
+        <div class="stat">
+          <div class="stat-label">Latest Weekly Index</div>
+          <div class="stat-value" id="stat-score">—</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Confidence</div>
+          <div class="stat-value" id="stat-confidence">—</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Moisture / Precip Pct</div>
+          <div class="stat-value" id="stat-percentiles">—</div>
+        </div>
+      </div>
+      <div class="chart-wrap">
+        <canvas id="score-chart"></canvas>
+      </div>
+      <p class="note" id="methodology-note">
+        Anomaly-based index ranked against each site's 2016–2025 rolling 7-day baseline (±7 DOY).
+        Chronically dry climates (e.g., Sacramento) read as normal for their own baseline.
+      </p>
+    </section>
+  </main>
+
+  <footer>
+    <span><strong>Conditions Index (Prototype)</strong> — Portfolio Demo (Non-Commercial)</span>
+    <span>
+      <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Weather data by Open-Meteo.com</a>
+      &nbsp;|&nbsp;
+      &copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap contributors</a>
+    </span>
+  </footer>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""
+  ></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

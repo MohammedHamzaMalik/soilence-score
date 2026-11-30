@@ -84,6 +84,12 @@ class AggregationResult:
     rows: list[DailyObservation]
     discarded_incomplete: int
 
+@dataclass(frozen=True)
+class SiteRow:
+    id: Any
+    code: str
+    lat: float
+    lon: float   
 
 def _normalize_unit(raw_unit: str | None) -> str | None:
     if raw_unit is None:
@@ -248,7 +254,7 @@ def load_metrics_specs(conn: Connection) -> dict[str, MetricSpec]:
     }
 
 
-def load_sites(conn: Connection, site_code: str | None) -> list[dict[str, Any]]:
+def load_sites(conn: Connection, site_code: str | None) -> list[SiteRow]:
     query = """
         SELECT id, code, ST_Y(location) AS lat, ST_X(location) AS lon
         FROM sites
@@ -262,8 +268,9 @@ def load_sites(conn: Connection, site_code: str | None) -> list[dict[str, Any]]:
     rows = conn.execute(text(query), params).all()
     if site_code and not rows:
         raise GuardError(f"Unknown site_code: {site_code!r}")
-    return [{"id": row.id, "code": row.code, "lat": float(row.lat), "lon": float(row.lon)} for row in rows]
+    return [SiteRow(id=r.id, code=r.code, lat=float(r.lat), lon=float(r.lon)) for r in rows]  
 
+load_metric_specs = load_metrics_specs  # alias for ndvi_pull
 
 def upsert_observations(
     conn: Connection, site_id: Any, observations: list[DailyObservation]
@@ -386,8 +393,8 @@ def run_pull(
                 for win_start, win_end in date_windows:
                     payload = fetch_open_meteo_with_retry(
                         client,
-                        lat=site["lat"],
-                        lon=site["lon"],
+                        lat=site.lat,
+                        lon=site.lon,
                         start_date=win_start,
                         end_date=win_end,
                     )
@@ -396,7 +403,7 @@ def run_pull(
                     site_discarded += agg.discarded_incomplete
 
                 with engine.begin() as write_conn:
-                    ins, upd, unch = upsert_observations(write_conn, site["id"], site_rows)
+                    ins, upd, unch = upsert_observations(write_conn, site.id, site_rows)
 
                 totals["inserted"] += ins
                 totals["updated"] += upd
@@ -405,7 +412,7 @@ def run_pull(
 
                 logger.info(
                     "site_pull_complete site=%s windows=%d inserted=%d updated=%d unchanged=%d discarded=%d",
-                    site["code"],
+                    site.code,
                     len(date_windows),
                     ins,
                     upd,
@@ -413,8 +420,8 @@ def run_pull(
                     site_discarded,
                 )
             except Exception as exc:
-                totals["failed_sites"].append(site["code"])
-                logger.exception("site_pull_failed site=%s error=%s", site["code"], exc)
+                totals["failed_sites"].append(site.code)
+                logger.exception("site_pull_failed site=%s error=%s", site.code, exc)
 
     logger.info(
         "daily_pull_summary inserted=%d updated=%d unchanged=%d discarded=%d failed=%d",

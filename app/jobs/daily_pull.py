@@ -273,50 +273,58 @@ def load_sites(conn: Connection, site_code: str | None) -> list[SiteRow]:
 load_metric_specs = load_metrics_specs  # alias for ndvi_pull
 
 def upsert_observations(
-    conn: Connection, site_id: Any, observations: list[DailyObservation]
+    conn: Connection,
+    site_id: int,
+    observations: list[DailyObservation],
 ) -> tuple[int, int, int]:
-    inserted = 0
-    updated = 0
-    unchanged = 0
+    """Batch selective upsert into observations; returns (inserted, updated, unchanged)."""
+    if not observations:
+        return 0, 0, 0
+
     stmt = text(
         """
-        INSERT INTO observations (
-            site_id, source, metric, device_id, observed_at,
-            value, quality_flag, ingest_request_id, ingested_at
+        WITH incoming (metric, observed_at, value, quality_flag) AS (
+            SELECT * FROM UNNEST(
+                CAST(:metrics AS text[]),
+                CAST(:observed_ats AS timestamptz[]),
+                CAST(:values AS double precision[]),
+                CAST(:quality_flags AS text[])
+            )
+        ),
+        upserted AS (
+            INSERT INTO observations (site_id, source, metric, device_id, observed_at, value, quality_flag)
+            SELECT :site_id, 'daily_pull', i.metric, NULL, i.observed_at, i.value, i.quality_flag
+            FROM incoming i
+            ON CONFLICT ON CONSTRAINT uq_observations_natural_key
+            DO UPDATE SET
+                value = EXCLUDED.value,
+                quality_flag = EXCLUDED.quality_flag,
+                ingested_at = now()
+            WHERE observations.value IS DISTINCT FROM EXCLUDED.value
+               OR observations.quality_flag IS DISTINCT FROM EXCLUDED.quality_flag
+            RETURNING (xmax = 0) AS was_inserted
         )
-        VALUES (
-            :site_id, 'daily_pull', :metric, NULL, :observed_at,
-            :value, :quality_flag, NULL, now()
-        )
-        ON CONFLICT ON CONSTRAINT uq_observations_natural_key
-        DO UPDATE SET
-            value = EXCLUDED.value,
-            quality_flag = EXCLUDED.quality_flag,
-            ingested_at = now()
-        WHERE observations.value IS DISTINCT FROM EXCLUDED.value
-           OR observations.quality_flag IS DISTINCT FROM EXCLUDED.quality_flag
-        RETURNING (xmax = 0) AS is_insert
+        SELECT
+            COALESCE(COUNT(*) FILTER (WHERE was_inserted), 0) AS inserted,
+            COALESCE(COUNT(*) FILTER (WHERE NOT was_inserted), 0) AS updated
+        FROM upserted
         """
     )
 
-    for obs in observations:
-        is_insert = conn.execute(
-            stmt,
-            {
-                "site_id": site_id,
-                "metric": obs.metric,
-                "observed_at": obs.observed_at,
-                "value": obs.value,
-                "quality_flag": obs.quality_flag,
-            },
-        ).scalar_one_or_none()
-        if is_insert is True:
-            inserted += 1
-        elif is_insert is False:
-            updated += 1
-        else:
-            unchanged += 1
+    row = conn.execute(
+        stmt,
+        {
+            "site_id": site_id,
+            "metrics": [o.metric for o in observations],
+            "observed_ats": [o.observed_at for o in observations],
+            "values": [o.value for o in observations],
+            "quality_flags": [o.quality_flag for o in observations],
+        },
+    ).one()
 
+    inserted = int(row.inserted)
+    updated = int(row.updated)
+    unchanged = len(observations) - inserted - updated
     return inserted, updated, unchanged
 
 def verify_completeness(database_url: str) -> None:

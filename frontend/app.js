@@ -85,14 +85,16 @@ async function selectSite(siteCode, flyTo = false) {
   setBanner("Loading weekly scores...");
 
   try {
-    const res = await fetch(`${API_BASE}/scores?site_code=${encodeURIComponent(siteCode)}&weeks=16`);
+    const res = await fetch(
+      `${API_BASE}/scores?site_code=${encodeURIComponent(siteCode)}&start_date=2026-06-01&end_date=2026-08-31&weeks=16`
+    );
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
     const data = await res.json();
     const scores = data.scores || [];
 
-    const scoredWeeks = scores.filter((s) => s.score !== null);
+    const scoredWeeks = scores.filter((s) => s.score !== null && (s.confidence || 0) > 0);
     const latest = scoredWeeks[scoredWeeks.length - 1] || scores[scores.length - 1];
 
     if (latest) {

@@ -5,7 +5,7 @@ A hardened geospatial environmental data platform and weekly **Conditions Index 
 - **Live Map & Dashboard (GitHub Pages):** https://mohammedhamzamalik.github.io/soilence-score/
 - **Live API (Render):** https://soilence-score.onrender.com
 - **Interactive API Docs (OpenAPI):** https://soilence-score.onrender.com/docs
-- **90-Second Demo Video (Unlisted YouTube):** `<paste-unlisted-youtube-link-after-recording>`
+- **90-Second Demo Video (Unlisted YouTube):** https://youtu.be/0CCtzleCOnQ
 
 ---
 

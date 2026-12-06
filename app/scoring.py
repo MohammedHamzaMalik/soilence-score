@@ -125,6 +125,18 @@ def compute_weekly_score_from_series(
             components={"reason": "partial_week", "usable_days": usable_days},
         )
 
+    if baseline_completeness <= 0.0:
+        return WeeklySiteScore(
+            site_code=site_code,
+            site_name=site_name,
+            week_start=week_start.isoformat(),
+            score=None,
+            confidence=0.0,
+            source_used="daily_pull",
+            frozen_days_excluded=frozen_days,
+            components={"reason": "out_of_baseline_season"},
+        )
+    
     base_weights = (
         dict(SCORE_PARAMS["weights_4_metric"]) if ndvi_values else dict(SCORE_PARAMS["weights_3_metric"])
     )
